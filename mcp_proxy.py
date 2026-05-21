@@ -22,6 +22,9 @@ RELOAD_TOOL = {
 
 
 class MCPProxy:
+    # Max queued messages before we start dropping oldest (prevents unbounded memory)
+    _OUTBOUND_QUEUE_SIZE = 256
+
     def __init__(self, child_cmd: list[str]):
         self.child_cmd = child_cmd
         self.child: asyncio.subprocess.Process | None = None
@@ -33,17 +36,60 @@ class MCPProxy:
         self._child_alive = False
         self._buffer: list[bytes] = []
         self._forward_task: asyncio.Task | None = None
+        self._flush_task: asyncio.Task | None = None
         self._stderr_task: asyncio.Task | None = None
         self._watchdog_task: asyncio.Task | None = None
         self._pending_requests: dict[str | int, bool] = {}  # id -> True
+        self._stdout_writer: asyncio.StreamWriter | None = None
+        self._outbound_queue: asyncio.Queue | None = None
+
+    async def _init_stdout_writer(self):
+        """Initialize async stdout writer to avoid blocking the event loop."""
+        if self._stdout_writer is None:
+            loop = asyncio.get_event_loop()
+            transport, protocol = await loop.connect_write_pipe(
+                asyncio.streams.FlowControlMixin, os.fdopen(os.dup(sys.stdout.fileno()), 'wb')
+            )
+            self._stdout_writer = asyncio.StreamWriter(transport, protocol, None, loop)
 
     async def _write_stdout(self, data: bytes):
+        """Direct write to stdout (used for priority messages like errors and reload responses)."""
         try:
             async with self._stdout_lock:
-                sys.stdout.buffer.write(data)
-                sys.stdout.buffer.flush()
+                if self._stdout_writer is None:
+                    await self._init_stdout_writer()
+                self._stdout_writer.write(data)
+                await asyncio.wait_for(self._stdout_writer.drain(), timeout=30)
+        except asyncio.TimeoutError:
+            print("[mcp-proxy] stdout write timed out (pipe full, reader not consuming)", file=sys.stderr)
         except Exception:
             pass
+
+    async def _enqueue_stdout(self, data: bytes):
+        """Non-blocking enqueue for child stdout forwarding. Drops oldest if full."""
+        if self._outbound_queue is None:
+            self._outbound_queue = asyncio.Queue(maxsize=self._OUTBOUND_QUEUE_SIZE)
+        if self._outbound_queue.full():
+            # Drop oldest message to keep the pipe draining
+            try:
+                self._outbound_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+            print("[mcp-proxy] outbound queue full, dropped oldest message", file=sys.stderr)
+        self._outbound_queue.put_nowait(data)
+
+    async def _flush_to_client(self):
+        """Consumer: drains outbound queue to stdout. Blocks on drain but never blocks the forwarder."""
+        if self._outbound_queue is None:
+            self._outbound_queue = asyncio.Queue(maxsize=self._OUTBOUND_QUEUE_SIZE)
+        try:
+            while True:
+                data = await self._outbound_queue.get()
+                await self._write_stdout(data)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            print(f"[mcp-proxy] flush_to_client error: {e}", file=sys.stderr)
 
     async def _write_child(self, data: bytes):
         async with self._child_lock:
@@ -78,19 +124,22 @@ class MCPProxy:
             self._start_background_tasks()
 
     def _start_background_tasks(self):
+        if self._outbound_queue is None:
+            self._outbound_queue = asyncio.Queue(maxsize=self._OUTBOUND_QUEUE_SIZE)
         self._forward_task = asyncio.create_task(self._forward_child_stdout())
+        self._flush_task = asyncio.create_task(self._flush_to_client())
         self._stderr_task = asyncio.create_task(self._forward_child_stderr())
         self._watchdog_task = asyncio.create_task(self._watch_child())
 
     async def _stop_background_tasks(self):
-        for t in (self._forward_task, self._stderr_task, self._watchdog_task):
+        for t in (self._forward_task, self._flush_task, self._stderr_task, self._watchdog_task):
             if t:
                 t.cancel()
                 try:
                     await t
                 except (asyncio.CancelledError, Exception):
                     pass
-        self._forward_task = self._stderr_task = self._watchdog_task = None
+        self._forward_task = self._flush_task = self._stderr_task = self._watchdog_task = None
 
     async def kill_child(self):
         self._child_alive = False
@@ -129,15 +178,15 @@ class MCPProxy:
             print(f"[mcp-proxy] watchdog error: {e}", file=sys.stderr)
 
     async def _stop_forward_tasks(self):
-        """Stop only forward/stderr tasks (not watchdog)."""
-        for t in (self._forward_task, self._stderr_task):
+        """Stop only forward/stderr/flush tasks (not watchdog)."""
+        for t in (self._forward_task, self._flush_task, self._stderr_task):
             if t:
                 t.cancel()
                 try:
                     await t
                 except (asyncio.CancelledError, Exception):
                     pass
-        self._forward_task = self._stderr_task = None
+        self._forward_task = self._flush_task = self._stderr_task = None
 
     async def reinit_child(self):
         if not self.init_msg or not self.child:
@@ -173,7 +222,7 @@ class MCPProxy:
                     sys.stderr.buffer.write(b"[mcp-proxy] child stdout (non-JSON): " + line)
                     sys.stderr.buffer.flush()
                     continue
-                await self._write_stdout(line)
+                await self._enqueue_stdout(line)
         except asyncio.CancelledError:
             raise
         except Exception as e:

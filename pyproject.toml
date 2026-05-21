@@ -2,7 +2,7 @@
 name = "mcp-proxy"
 version = "0.1.0"
 description = "Transparent JSON-RPC proxy with hot-reload for MCP servers"
-requires-python = ">=3.10"
+requires-python = ">=3.12,<3.13"
 
 [build-system]
 requires = ["hatchling"]
