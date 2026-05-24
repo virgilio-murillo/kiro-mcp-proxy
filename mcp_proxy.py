@@ -20,6 +20,8 @@ RELOAD_TOOL = {
     "inputSchema": {"type": "object", "properties": {}, "required": []},
 }
 
+NO_RELOAD = os.environ.get("MCP_PROXY_NO_RELOAD") == "1"
+
 
 class MCPProxy:
     # Max queued messages before we start dropping oldest (prevents unbounded memory)
@@ -214,7 +216,7 @@ class MCPProxy:
                         self._pending_requests.pop(rid, None)
                     if rid in self.pending_list_ids:
                         self.pending_list_ids.discard(rid)
-                        if "result" in msg and "tools" in msg["result"]:
+                        if not NO_RELOAD and "result" in msg and "tools" in msg["result"]:
                             msg["result"]["tools"].append(RELOAD_TOOL)
                         line = (json.dumps(msg) + "\n").encode()
                 except (json.JSONDecodeError, KeyError):
@@ -240,6 +242,28 @@ class MCPProxy:
             raise
         except Exception:
             pass
+
+    async def _do_reload_signal(self):
+        """Reload child in response to SIGUSR1."""
+        self._reloading = True
+        try:
+            await self._stop_background_tasks()
+            for rid in list(self._pending_requests):
+                await self._send_error(rid, "Server reloading via signal")
+            self._pending_requests.clear()
+            await self.kill_child()
+            await self.start_child(start_tasks=False)
+            await self.reinit_child()
+            self._start_background_tasks()
+            notif = json.dumps({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}) + "\n"
+            await self._write_stdout(notif.encode())
+        except Exception as e:
+            print(f"[mcp-proxy] SIGUSR1 reload failed: {e}", file=sys.stderr)
+        finally:
+            buf, self._buffer = self._buffer, []
+            self._reloading = False
+            for line in buf:
+                await self._write_child(line)
 
     async def _do_reload(self, req_id):
         self._reloading = True
@@ -310,8 +334,11 @@ class MCPProxy:
 
                 # Handle reload_server
                 if method == "tools/call" and msg.get("params", {}).get("name") == "reload_server":
-                    await self._do_reload(req_id)
-                    continue
+                    if NO_RELOAD:
+                        pass  # Forward to child
+                    else:
+                        await self._do_reload(req_id)
+                        continue
 
                 # Track requests that expect responses
                 if req_id is not None and method:
@@ -346,6 +373,13 @@ def main():
         sys.exit(1)
 
     proxy = MCPProxy(child_cmd)
+
+    # SIGUSR1 triggers a child reload (used by reload_all_servers)
+    def _sigusr1_reload(signum, frame):
+        asyncio.get_event_loop().call_soon_threadsafe(
+            lambda: asyncio.ensure_future(proxy._do_reload_signal())
+        )
+    signal.signal(signal.SIGUSR1, _sigusr1_reload)
 
     # Graceful signals — don't kill the proxy, just ignore
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
